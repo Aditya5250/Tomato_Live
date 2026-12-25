@@ -96,4 +96,17 @@ router.get('/me', authenticate, async (req, res, next) => {
   }
 });
 
+router.get('/restaurants', async (_req, res, next) => {
+  try {
+    const restaurants = await User.find({ role: 'restaurant' })
+      .sort({ createdAt: -1 })
+      .limit(50);
+    return res.status(200).json({
+      restaurants: restaurants.map((r) => r.toPublicJSON()),
+    });
+  } catch (err) {
+    return next(err);
+  }
+});
+
 export default router;

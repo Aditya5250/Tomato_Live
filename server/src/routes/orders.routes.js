@@ -188,6 +188,22 @@ router.post(
   }
 );
 
+router.get('/', authenticate, async (req, res, next) => {
+  try {
+    const filter = {};
+    if (req.user.role === 'customer') filter.customerId = req.user.id;
+    else if (req.user.role === 'restaurant') filter.restaurantId = req.user.id;
+    else if (req.user.role === 'rider') filter.riderId = req.user.id;
+
+    const orders = await Order.find(filter).sort({ createdAt: -1 }).limit(50);
+    return res.status(200).json({
+      orders: orders.map((o) => o.toPublicJSON()),
+    });
+  } catch (err) {
+    return next(err);
+  }
+});
+
 router.get('/:id', authenticate, async (req, res, next) => {
   try {
     if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
