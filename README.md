@@ -1,15 +1,24 @@
-# Tomato Live — Order Dispatch & Live Tracking Backend (MERN + Redis)
+# Tomato Live
 
-High-throughput order dispatch, 5-second rider location ingestion, race-safe concurrent offer assignment, real-time SSE tracking with dynamic ETA, signed payment webhooks, and grounded AI support.
+Real-time food order dispatch, rider location ingestion, and live customer tracking backend built on **MERN + Redis** (MongoDB, Express, React, Node.js, Redis GEO, BullMQ).
+
+## Live Deployment
+
+- **Backend API (Render):** https://tomato-live-api-hpgc.onrender.com
+- **OpenAPI / Swagger Docs:** https://tomato-live-api-hpgc.onrender.com/docs
+- **Health Check:** https://tomato-live-api-hpgc.onrender.com/health
+- **Frontend UI (Vercel):** https://tomatolive-nu.vercel.app
+
+*(Note: The Render free tier spins down after inactivity, so the first request after idle may take ~30–50 seconds to wake up.)*
 
 ---
 
-## Architecture
+## How It Works
 
 ```mermaid
 flowchart LR
   Client[Customer / Restaurant / Rider] --> API[Express API + Rate Limiter]
-  API --> Mongo[(MongoDB: Orders, Offers, Users, Payments, Idempotency)]
+  API --> Mongo[(MongoDB Atlas)]
   API --> RedisGeo[(Redis GEO + 60s Heartbeat TTL)]
   API -->|Order READY| Queue[BullMQ Dispatch Queue]
   Queue --> Worker[Async Dispatch Worker]
@@ -19,22 +28,50 @@ flowchart LR
   PubSub --> SSE[GET /api/orders/:id/track SSE]
 ```
 
-### Tech Stack (MERN + Redis)
-- **MongoDB + Mongoose**: Orders, Users/Actors, Offers, Idempotency Records, Payment Events
-- **Express.js + Node.js**: REST API, Zod validation, JWT RBAC, SSE Gateway, Swagger UI (`/docs`)
-- **Redis (`ioredis` + `bullmq`)**: `GEOADD`/`GEOSEARCH` rider index, 60s heartbeat TTL, async dispatch queue, Pub/Sub for SSE, rate limiting
-- **React + Vite (`client/`)**: Optional live order tracking & AI support UI
+### Design Highlights
+
+- **Zero Double Assignment:** Accepting an offer runs a three-step atomic claim using `findOneAndUpdate`:
+  1. Claim the `PENDING`, non-expired `Offer` (`expiresAt > now`).
+  2. Increment the rider's `activeOrderCount` only when `activeOrderCount < capacity`.
+  3. Assign `riderId` on the `Order` only when `status === 'READY'` and `riderId === null`. If another rider won the race, the rider's capacity increment rolls back immediately.
+- **30-Second Cascading Offers:** When an order hits `READY`, the HTTP handler only enqueues a BullMQ job and returns right away. The worker picks the nearest online rider, creates a 30-second offer, and schedules a delayed cascade check. If the rider accepts after 30s, the server rejects with `409 OFFER_EXPIRED` and the worker moves on to the next rider.
+- **Scaling 5-Second Location Pings:** `POST /api/riders/:id/location` pipelines `GEOADD`, a 60-second `SETEX` heartbeat, and `HSET` metadata into Redis in one round trip. Riders silent for >60 seconds expire automatically and are pruned from `GEOSEARCH`. MongoDB is synced lazily at most once every 30 seconds per rider.
+- **Realtime SSE Tracking & ETA:** `GET /api/orders/:id/track` (also accepts `?token=` for browser `EventSource`) sends an initial `snapshot` and streams `status_update`, `rider_assigned`, and `location_update` events with recalculated Haversine ETA over a shared Redis Pub/Sub hub.
+- **Signed & Idempotent Payments:** `POST /api/payments/webhook` verifies `X-Signature: t=<unix>,v1=<hex HMAC-SHA256>` against the raw request body (`whsec_aiopen_r2_test`), rejects timestamps older than 300s, deduplicates by event `id`, and transitions `PLACED → ACCEPTED` only on `payment.succeeded`.
+- **Grounded AI Support:** `POST /api/support/ask` fetches real order, dispatch-attempt, and rider-location state via tool calls (`getOrderStatus`, `getDispatchTimeline`, `getRiderLocation`, `classifyDelayReason`) so it never invents a status, and classifies delay causes for ops (`DISPATCH_CONTENTION`, `RESTAURANT_PREP_DELAY`, `PAYMENT_PENDING`, `RIDER_OFFLINE_OR_SILENT`, `TRANSIT_DELAY`).
+- **Bonus Features:** 2-order route batching for riders with aligned pickups/drop-offs, surge-aware zone multipliers (`1.0x–2.0x`), and Redis-backed rate limiting (`429 RATE_LIMITED`).
 
 ---
 
-## Quick Start
+## API & SSE Reference
+
+| Endpoint | Auth / Role | Purpose |
+|---|---|---|
+| `POST /api/auth/register` | Public | Register `customer`, `restaurant`, `rider`, or `admin` |
+| `POST /api/auth/login` | Public | Authenticate and receive JWT |
+| `GET /api/auth/restaurants` | Public | List registered restaurants |
+| `POST /api/orders` | `customer` | Create order (requires `Idempotency-Key` header) |
+| `GET /api/orders` | Authenticated | List orders scoped to the current user |
+| `GET /api/orders/:id` | Owner / Admin | Get order details (`id`, `status`, `total`, `timeline`) |
+| `POST /api/orders/:id/status` | Role-gated | Transition `PLACED → ACCEPTED → READY → PICKED_UP → DELIVERED` or `CANCELLED` |
+| `GET /api/orders/:id/track` | Owner / Admin | SSE stream (`snapshot`, `rider_assigned`, `location_update`, `status_update`, `done`) |
+| `POST /api/riders/:id/location` | `rider` | Ingest GPS ping (`{ lat, lng, speedKmh? }`) |
+| `GET /api/riders/:id/offers` | `rider` | List active offers (`{ offers: [{ offer_id, order_id }] }`) |
+| `POST /api/riders/:id/offers/:offerId/accept` | `rider` | Atomically accept a pending offer |
+| `POST /api/payments/webhook` | `X-Signature` | Process signed payment webhook idempotently |
+| `POST /api/support/ask` | Owner / Admin | Grounded AI order status & delay explanation |
+| `POST /api/eval/actors` | `ENABLE_EVAL_HOOKS` | Bulk-create riders, restaurants, and customers for testing |
+
+---
+
+## Local Development & Testing
 
 ### 1. Start MongoDB & Redis
 ```bash
 docker compose up -d
 ```
 
-### 2. Configure & Start Backend
+### 2. Run the Backend
 ```bash
 cd server
 cp .env.example .env
@@ -42,78 +79,17 @@ npm install
 npm start
 ```
 
-Server runs at `http://localhost:3000`.  
-Interactive OpenAPI docs: **`http://localhost:3000/docs`** (raw spec at `/docs/openapi.json`).
-
-### Environment Variables (`server/.env`)
-| Variable | Default / Required | Description |
-|---|---|---|
-| `PORT` | `3000` | HTTP server port |
-| `MONGO_URI` | `mongodb://127.0.0.1:27017/tomato_live` | MongoDB connection string |
-| `REDIS_URL` | `redis://127.0.0.1:6379` | Redis connection string |
-| `JWT_SECRET` | `dev_jwt_secret_change_in_production` | JWT signing secret |
-| `PAYMENT_WEBHOOK_SECRET` | `whsec_aiopen_r2_test` | HMAC-SHA256 secret for `/api/payments/webhook` |
-| `ENABLE_EVAL_HOOKS` | `true` | Enables `POST /api/eval/actors` |
-| `GEMINI_API_KEY` | *(optional)* | Enables Gemini 2.5 Flash tool-grounded answers (falls back to deterministic tool synthesis if unset) |
-
----
-
-## API Contract & Endpoints
-
-### Auth & Roles (`customer`, `restaurant`, `rider`, `admin`)
-- `POST /api/auth/register` — Create user, returns `{ token, user }`
-- `POST /api/auth/login` — Authenticate, returns `{ token, user }`
-- `GET /api/auth/me` — Current user profile
-
-### Eval Test Hooks
-- `POST /api/eval/actors` — Bulk-creates riders, restaurants, and customers near `{ lat, lng }` with JWT tokens and seeds Redis GEO + 60s heartbeats.
-
-### Orders & State Machine (`PLACED → ACCEPTED → READY → PICKED_UP → DELIVERED`)
-- `POST /api/orders` *(requires `Idempotency-Key` header)* — Idempotent order creation with SHA-256 payload hash verification.
-- `GET /api/orders/:id` — Returns order JSON including `id`, `status`, `total`, `paymentStatus`, `riderId`, and `timeline`.
-- `POST /api/orders/:id/status` — Enforces legal transitions, role/ownership rules, and `paymentStatus === 'PAID'` before `ACCEPTED`. Transitioning to `READY` enqueues an async dispatch job.
-
-### Payments
-- `POST /api/payments/webhook` — Verifies `X-Signature: t=<unix>,v1=<hex HMAC-SHA256(secret, "<t>.<raw body>")>`, rejects stale timestamps (>300s), deduplicates by event `id`, and transitions `PLACED → ACCEPTED`.
-
-### Rider Locations & Concurrent Dispatch
-- `POST /api/riders/:id/location` — High-frequency GPS ping stored in Redis GEO + 60s heartbeat TTL (`rider:heartbeat:<id>`). Riders silent >60s are automatically excluded/marked offline. Also fans out live location + Haversine ETA to active order SSE streams.
-- `GET /api/riders/:id/offers` — Returns `{"offers": [{"offer_id", "order_id"}]}` for active non-expired offers.
-- `POST /api/riders/:id/offers/:offerId/accept` — Race-safe 3-stage atomic claim:
-  1. Claims `PENDING` non-expired `Offer` (`expiresAt > now`).
-  2. Atomically increments rider `activeOrderCount` only if `activeOrderCount < capacity`.
-  3. Atomically assigns `Order` only if `status === 'READY'` and `riderId === null` (rolling back rider capacity if another rider won).
-
-### Realtime Tracking (SSE)
-- `GET /api/orders/:id/track` *(supports `Authorization: Bearer` or `?token=<jwt>`)* — Server-Sent Events stream:
-  - `event: snapshot` — Initial order status, rider coordinates, and ETA.
-  - `event: status_update` / `rider_assigned` / `location_update` — Real-time updates pushed via shared Redis Pub/Sub hub.
-  - `event: done` — Emitted when order reaches `DELIVERED` or `CANCELLED`.
-
-### Grounded AI Support
-- `POST /api/support/ask` — Executes real DB/Redis tool calls (`getOrderStatus`, `getDispatchTimeline`, `getRiderLocation`, `classifyDelayReason`) to answer *"where is my order?"* and *"why is it late?"* without ever inventing a status, plus ops delay classification (`DISPATCH_CONTENTION`, `RESTAURANT_PREP_DELAY`, `PAYMENT_PENDING`, `RIDER_OFFLINE_OR_SILENT`, `TRANSIT_DELAY`).
-
-### Bonus Features
-- **2-Order Route Batching**: Riders with `activeOrders === 1` and `capacity >= 2` receive a scoring bonus for aligned pickups (≤1.5 km) and drop-offs (≤3.0 km).
-- **Surge-Aware Assignment**: Dynamically computes `1.0x–2.0x` surge multiplier from `readyOrders / availableRiders`.
-- **Rate Limiting**: Redis-backed rate limiting returning standard `429 RATE_LIMITED` responses.
-
----
-
-## Testing & Simulation
-
+### 3. Run the Frontend
 ```bash
-# Run unit + race-condition tests
-cd server
-NODE_ENV=test npm test
-
-# Run 100-rider / 200-order live simulator (requires running server + Mongo + Redis)
-npm run simulate
+cd client
+cp .env.example .env
+npm install
+npm run dev
 ```
 
----
-
-## Walkthrough Notes
-1. **Preventing Double Assignment**: `acceptOffer` uses atomic conditional `findOneAndUpdate` on `Offer` (`status: 'PENDING', expiresAt > now`), `User` (`$expr: { $lt: ['$activeOrderCount', '$capacity'] }`), and `Order` (`status: 'READY', riderId: null`) with automatic rollback if any downstream step fails.
-2. **Accepting After 30s Timeout**: `Offer.findOneAndUpdate` checks `expiresAt: { $gt: now }`; expired offers are marked `EXPIRED` and rejected with `409 OFFER_EXPIRED`, while the BullMQ delayed job cascades the order to the next nearest rider.
-3. **Scaling 5s Location Writes**: Pings write to Redis in-memory (`GEOADD` + `SETEX` + `HSET` in a single pipeline) rather than MongoDB, with MongoDB synced lazily at most once every 30s per rider.
+### 4. Run Tests & 100-Rider Simulator
+```bash
+cd server
+NODE_ENV=test npm test   # 38 unit & concurrency race tests
+npm run simulate         # 100 moving riders + 200 concurrent orders
+```
